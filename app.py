@@ -1,107 +1,170 @@
 """
 Caffeinated (Win) — keep your Windows PC awake.
 Main window + system tray. Settings persist between sessions.
+
+All state lives on the Tk thread. The tray, hotkey and keyboard-hook threads only
+ever hand work over with root.after().
 """
 from __future__ import annotations
-import sys, json, os, time, threading, winreg
+import ctypes, json, os, re, sys, threading, time, winreg
+from ctypes import wintypes
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 import tkinter as tk
-from tkinter import messagebox
 import pystray
 from pystray import MenuItem as Item
 from PIL import ImageTk
 
-from keepAwake import set_awake, clear_awake, turn_off_display, last_input_tick
-from logo import make_logo
+import ui
+from catmode import KeyboardLock, UNLOCK_WORD
 from hotkeys import HotkeyThread, parse_combo, is_valid_key, vk_to_key, format_combo, format_key
+from keepAwake import AwakeRequest, turn_off_display, last_input_tick, display_timeout_seconds
+from logo import make_logo, make_cat
+from ui import px, label, Button, Card, Field, Switch
 
 APP_NAME    = "Caffeinated (Win)"
-APP_REG_KEY = "CaffeinatedWin"
+VERSION     = "1.2.0"
+APP_REG_KEY = "CaffeinatedWin"          # same value name the installer writes
 CONFIG_DIR  = Path(os.environ.get("APPDATA", Path.home())) / "caffeinated-windows"
 CONFIG_FILE = CONFIG_DIR / "settings.json"
 
-BG, PANEL, TEXT, MUTED  = "#1a1a2e", "#22223a", "#f0f0f8", "#a8a8c0"
-ACCENT, TRACK           = "#e8a87c", "#2e2e4a"
-GREEN, RED              = "#4db87a", "#c94f4f"
-WIN_W, WIN_H            = 370, 860
-
-HOTKEY_ACTIONS = [("quit", "Quit"), ("display_off", "Turn off display"), ("toggle", "Toggle caffeination")]
+CONTENT_W       = 360
+MAX_MINUTES     = 1440
+MAX_PRESETS     = 5
+DEFAULT_TIMERS  = [30, 60, 120]
+HOTKEY_ACTIONS  = [("toggle", "Start / stop"), ("display_off", "Turn screens off"),
+                   ("cat_mode", "Cat mode"), ("quit", "Quit")]
 DEFAULT_LEADER  = "ctrl+/"
-DEFAULT_HOTKEYS = {"quit": "q", "display_off": "d", "toggle": "c"}
+DEFAULT_HOTKEYS = {"quit": "q", "display_off": "d", "toggle": "c", "cat_mode": "k"}
 
 
 # ── Settings ────────────────────────────────────────────────────────────────
+
+def _load_hotkeys(raw) -> dict[str, str]:
+    """Keep every valid saved key; fill only the gaps, without reusing a taken key."""
+    raw, keys = raw if isinstance(raw, dict) else {}, {}
+    for name in DEFAULT_HOTKEYS:
+        k = raw.get(name)
+        if isinstance(k, str) and is_valid_key(k) and k.strip().lower() not in keys.values():
+            keys[name] = k.strip().lower()
+    for name, default in DEFAULT_HOTKEYS.items():
+        if name not in keys:
+            keys[name] = next(k for k in default + "abcdefghijklmnopqrstuvwxyz" if k not in keys.values())
+    return keys
+
 
 @dataclass
 class Settings:
     auto_start:      bool      = False
     keep_display_on: bool      = False
-    start_on_boot:   bool      = False
-    custom_timers:   list[int] = field(default_factory=lambda: [30, 60, 120])
+    custom_timers:   list[int] = field(default_factory=lambda: list(DEFAULT_TIMERS))
     hotkey_leader:   str       = DEFAULT_LEADER      # global chord prefix; "" disables
     hotkeys:         dict      = field(default_factory=lambda: dict(DEFAULT_HOTKEYS))
 
     def save(self) -> None:
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            CONFIG_FILE.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+            tmp = CONFIG_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+            tmp.replace(CONFIG_FILE)
         except OSError:
             pass
 
     @classmethod
     def load(cls) -> "Settings":
-        if not CONFIG_FILE.exists():
-            return cls()
         try:
             d = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            timers = [int(t) for t in d.get("custom_timers", [30, 60, 120])
-                      if isinstance(t, (int, float)) and 1 <= t <= 1440]
+            timers = [int(t) for t in d.get("custom_timers", [])
+                      if isinstance(t, (int, float)) and 1 <= t <= MAX_MINUTES]
             leader = d.get("hotkey_leader", DEFAULT_LEADER)
             if not isinstance(leader, str) or (leader and parse_combo(leader) is None):
                 leader = DEFAULT_LEADER
-            raw_hk  = d.get("hotkeys", {}) if isinstance(d.get("hotkeys"), dict) else {}
-            hotkeys = dict(DEFAULT_HOTKEYS)
-            for name in hotkeys:
-                k = raw_hk.get(name)
-                if isinstance(k, str) and is_valid_key(k):
-                    hotkeys[name] = k.strip().lower()
-            # duplicate keys fall back to defaults
-            if len(set(hotkeys.values())) != len(hotkeys):
-                hotkeys = dict(DEFAULT_HOTKEYS)
             return cls(
                 auto_start      = bool(d.get("auto_start", False)),
                 keep_display_on = bool(d.get("keep_display_on", False)),
-                start_on_boot   = bool(d.get("start_on_boot", False)),
-                custom_timers   = timers or [30, 60, 120],
+                custom_timers   = timers[:MAX_PRESETS] or list(DEFAULT_TIMERS),
                 hotkey_leader   = leader,
-                hotkeys         = hotkeys,
+                hotkeys         = _load_hotkeys(d.get("hotkeys")),
             )
-        except (json.JSONDecodeError, OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, AttributeError):
             return cls()
 
 
-# ── Helpers ─────────────────────────────────────────────────────────────────
+# ── Windows integration ─────────────────────────────────────────────────────
 
-def _pythonw() -> str:
-    p = Path(sys.executable).parent / "pythonw.exe"
-    return str(p) if p.exists() else sys.executable
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def _launch_command() -> str:
+    exe = Path(sys.executable)
+    if getattr(sys, "frozen", False):
+        return f'"{exe}"'
+    pythonw = exe.with_name("pythonw.exe")
+    return f'"{pythonw if pythonw.exists() else exe}" "{Path(__file__).resolve()}"'
+
+
+def boot_startup_enabled() -> bool:
+    """The registry is the only record, as the installer can set this too."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as k:
+            return bool(winreg.QueryValueEx(k, APP_REG_KEY)[0])
+    except OSError:
+        return False
 
 
 def set_boot_startup(enabled: bool) -> None:
-    reg_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-    value    = f'"{_pythonw()}" "{Path(__file__).resolve()}"'
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_SET_VALUE) as k:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
             if enabled:
-                winreg.SetValueEx(k, APP_REG_KEY, 0, winreg.REG_SZ, value)
+                winreg.SetValueEx(k, APP_REG_KEY, 0, winreg.REG_SZ, _launch_command())
             else:
-                try:    winreg.DeleteValue(k, APP_REG_KEY)
-                except FileNotFoundError: pass
+                winreg.DeleteValue(k, APP_REG_KEY)
     except OSError:
         pass
 
+
+_user32   = ctypes.WinDLL("user32")
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel32.CreateEventW.restype  = wintypes.HANDLE
+_kernel32.SetEvent.argtypes     = [wintypes.HANDLE]
+_kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_user32.GetForegroundWindow.restype    = wintypes.HWND
+_user32.SetForegroundWindow.argtypes   = [wintypes.HWND]
+
+
+class SingleInstance:
+    """Launching the app again brings up the running copy instead of a second one."""
+
+    def __init__(self):
+        self._event = _kernel32.CreateEventW(None, False, False, f"Local\\{APP_REG_KEY}.show")
+        self.is_first = ctypes.get_last_error() != 183          # ERROR_ALREADY_EXISTS
+
+    def notify_first(self) -> None:
+        _kernel32.SetEvent(self._event)
+
+    def watch(self, on_launch: Callable[[], None]) -> None:
+        def loop():
+            while _kernel32.WaitForSingleObject(self._event, 0xFFFFFFFF) == 0:
+                on_launch()
+        threading.Thread(target=loop, daemon=True, name="single-instance").start()
+
+
+def pointer_work_area(x: int, y: int) -> tuple[int, int, int, int]:
+    """Usable rectangle (left, top, right, bottom) of the screen containing x, y."""
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+    _user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    _user32.MonitorFromPoint.restype  = wintypes.HMONITOR
+    _user32.GetMonitorInfoW.argtypes  = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+    mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    _user32.GetMonitorInfoW(_user32.MonitorFromPoint(wintypes.POINT(x, y), 2), ctypes.byref(mi))
+    return mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom
+
+
+# ── Small helpers ───────────────────────────────────────────────────────────
 
 # Tk event.state modifier bits (Windows)
 TK_SHIFT, TK_CTRL, TK_ALT = 0x0001, 0x0004, 0x20000
@@ -118,482 +181,514 @@ def _event_key(event) -> Optional[str]:
     return key
 
 
-# ── Preset editor dialog ─────────────────────────────────────────────────────
-
-class PresetEditor(tk.Toplevel):
-    def __init__(self, parent: tk.Misc, app: "CaffeinatedApp"):
-        super().__init__(parent)
-        self.app = app
-        self.title(f"{APP_NAME} — Timer presets")
-        self.configure(bg=PANEL); self.resizable(False, False)
-        self.transient(parent); self.grab_set()
-
-        tk.Label(self, text="Timer presets", font=("Segoe UI",11,"bold"), bg=PANEL, fg=TEXT).pack(anchor="w", padx=16, pady=(14,4))
-        tk.Label(self, text="One duration (minutes) per line. Up to 5 values.",
-                 font=("Segoe UI",9), bg=PANEL, fg=MUTED).pack(anchor="w", padx=16, pady=(0,8))
-
-        self._txt = tk.Text(self, width=18, height=6, font=("Segoe UI",11),
-                            bg=BG, fg=TEXT, insertbackground=TEXT, relief=tk.FLAT, bd=4, pady=4)
-        self._txt.pack(padx=16, pady=(0,12))
-        self._txt.insert("1.0", "\n".join(str(t) for t in app.settings.custom_timers))
-
-        brow = tk.Frame(self, bg=PANEL); brow.pack(fill="x", padx=16, pady=(0,14))
-        tk.Button(brow, text="Cancel", command=self.destroy,
-                  font=("Segoe UI",9), bg=BG, fg=TEXT, relief=tk.FLAT, padx=12, pady=6, cursor="hand2").pack(side="right")
-        tk.Button(brow, text="Save", command=self._save,
-                  font=("Segoe UI",9,"bold"), bg=ACCENT, fg="#1a1a2e",
-                  activebackground="#f0bc9a", relief=tk.FLAT, padx=12, pady=6, cursor="hand2").pack(side="right", padx=(0,8))
-        self.bind("<Escape>", lambda _: self.destroy())
-
-        self.update_idletasks()
-        px = parent.winfo_rootx() + (parent.winfo_width()  - self.winfo_width())  // 2
-        py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
-        self.geometry(f"+{max(0,px)}+{max(0,py)}")
-
-    def _save(self):
-        timers = []
-        for ln in self._txt.get("1.0", tk.END).strip().splitlines():
-            ln = ln.strip()
-            if not ln: continue
-            try:
-                v = int(ln)
-                if 1 <= v <= 1440: timers.append(v)
-            except ValueError: pass
-        if not timers:
-            messagebox.showwarning(APP_NAME, "Enter at least one valid duration (1–1440).", parent=self); return
-        self.app.settings.custom_timers = timers[:5]
-        self.app.settings.save()
-        self.app._rebuild_preset_buttons()
-        self.destroy()
+def format_clock(seconds: int) -> str:
+    mm, ss = divmod(seconds, 60)
+    hh, mm = divmod(mm, 60)
+    return f"{hh}:{mm:02d}:{ss:02d}" if hh else f"{mm}:{ss:02d}"
 
 
-# ── Main app ─────────────────────────────────────────────────────────────────
+def format_minutes(m: int) -> str:
+    """Compact label for a preset: 45m, 2h, 1h30."""
+    h, rest = divmod(m, 60)
+    return f"{m}m" if not h else f"{h}h{rest:02d}" if rest else f"{h}h"
+
+
+def parse_minutes(text: str) -> Optional[int]:
+    return int(text) if text.isascii() and text.isdigit() and 1 <= int(text) <= MAX_MINUTES else None
+
+
+# ── App ─────────────────────────────────────────────────────────────────────
 
 class CaffeinatedApp:
-    def __init__(self):
-        self.settings     = Settings.load()
-        self._lock        = threading.Lock()
-        self._stop        = threading.Event()
-        self.enabled      = False
-        self.keep_display = self.settings.keep_display_on
-        self.timer_end:   Optional[float] = None
-        self._reaffirm_at = 0.0
-        # set while the display was turned off on purpose: drop ES_DISPLAY_REQUIRED
-        # until the user touches the machine again, so the heartbeat can't re-light it
-        self._display_suppressed = False
-        self._display_off_tick   = 0
-        self._capturing: Optional[str] = None   # hotkey field currently waiting for a key
+    def __init__(self, instance: SingleInstance):
+        self.settings = Settings.load()
+        self.enabled  = False
+        self.minutes:   Optional[int]   = None    # chosen duration; None = until stopped
+        self.timer_end: Optional[float] = None
+        # Set while the screens were turned off on purpose: the keep-screens-on
+        # request is dropped until the user is back, else it would light them again.
+        self._blanked    = False
+        self._blank_tick: Optional[int] = None
+        self._capturing:  Optional[str] = None    # hotkey row waiting for a key
+        self._prev_window = None                  # had focus before cat mode
 
-        self._build_gui()
+        self._instance = instance
+        self._awake    = AwakeRequest("Caffeinated is keeping this PC awake")
+        self._keyboard = KeyboardLock(on_unlock_word=lambda: self._post(self._set_cat_mode, False))
+        self._hotkeys  = HotkeyThread(
+            # While a new shortcut is being recorded nothing is registered, so the
+            # current prefix can be pressed again instead of being swallowed.
+            get_bindings=lambda: ("" if self._capturing else self.settings.hotkey_leader, dict(self.settings.hotkeys)),
+            on_action=lambda name: self._post(self._run_action, name),
+            on_status=lambda msg: self._post(self._hk_status.config, text=msg or ""),
+        )
+        self._build_window()
         self._build_tray()
-        threading.Thread(target=self._heartbeat_loop, daemon=True).start()
-        self._hotkeys = HotkeyThread(
-            get_bindings=lambda: (self.settings.hotkey_leader, dict(self.settings.hotkeys)),
-            on_action=lambda name: self.root.after(0, self._run_action, name),
-            on_status=lambda msg: self.root.after(0, self._set_hotkey_status, msg),
-        )
-        self._hotkeys.start()
 
-        if self.settings.auto_start:
-            self._set_enabled(True)
-        self._tick()
+    def _post(self, fn: Callable, *args, **kw) -> None:
+        """Run fn on the Tk thread. Safe to call from any thread."""
+        try:
+            self.root.after(0, lambda: fn(*args, **kw))
+        except (RuntimeError, tk.TclError):
+            pass                                  # shutting down
 
-    # ── GUI ────────────────────────────────────────────────────────────────
+    # ── Window ─────────────────────────────────────────────────────────────
 
-    def _build_gui(self):
+    def _build_window(self) -> None:
+        ui.enable_dpi_awareness()
         self.root = tk.Tk()
+        self.root.withdraw()
         self.root.title(APP_NAME)
-        self.root.configure(bg=BG)
+        self.root.configure(bg=ui.BG)
         self.root.resizable(False, False)
-        self.root.geometry(f"{WIN_W}x{WIN_H}")
-        self.root.protocol("WM_DELETE_WINDOW", lambda: self.root.withdraw())
+        self.root.protocol("WM_DELETE_WINDOW", self.root.withdraw)
 
-        # Header
-        hdr = tk.Frame(self.root, bg=BG, padx=16, pady=12); hdr.pack(fill="x")
-        self._icon_img  = None
-        self._icon_lbl  = tk.Label(hdr, bg=BG)
-        self._icon_lbl.pack(side="left", padx=(0, 8))
-        tk.Label(hdr, text=APP_NAME, font=("Segoe UI",13,"bold"), bg=BG, fg=TEXT).pack(side="left")
+        photos = [ImageTk.PhotoImage(make_logo(s)) for s in (16, 32, 48, 64, 128, 256)]
+        self.root.iconphoto(True, *photos)
+        self._photos = {"icon": photos,
+                        "logo": ImageTk.PhotoImage(make_logo(px(28))),
+                        "cat":  ImageTk.PhotoImage(make_cat(px(40)))}
 
-        # Status pill
-        pill_frame = tk.Frame(self.root, bg=BG); pill_frame.pack(pady=(0, 8))
-        self._pill = tk.Canvas(pill_frame, width=160, height=32, bg=BG, highlightthickness=0)
-        self._pill.pack()
+        holder = tk.Frame(self.root, bg=ui.BG)
+        holder.pack(padx=px(16), pady=px(16))
+        holder.columnconfigure(0, minsize=px(CONTENT_W))
+        self._pages = {"main": self._build_main(holder), "settings": self._build_settings(holder)}
+        for page in self._pages.values():
+            page.grid(row=0, column=0, sticky="nsew")
+        self._show_page("main")
 
-        # Big toggle
-        self._toggle_btn = tk.Button(
-            self.root, text="Start Caffeination", command=self._on_toggle,
-            font=("Segoe UI",11,"bold"), bg=ACCENT, fg="#1a1a2e",
-            activebackground="#f0bc9a", activeforeground="#1a1a2e",
-            relief=tk.FLAT, padx=20, pady=10, cursor="hand2", width=24,
-        )
-        self._toggle_btn.pack(pady=(0, 14))
-
-        # ── Display card ───────────────────────────────────────────────────
-        disp = tk.Frame(self.root, bg=PANEL, padx=16, pady=10); disp.pack(fill="x", padx=16, pady=(0, 10))
-        self._display_var = tk.BooleanVar(value=self.keep_display)
-        tk.Checkbutton(
-            disp, text="Keep display on (prevent screen sleep)",
-            variable=self._display_var, command=self._on_display_toggle,
-            font=("Segoe UI",10), bg=PANEL, fg=TEXT,
-            selectcolor=BG, activebackground=PANEL, activeforeground=TEXT,
-        ).pack(anchor="w")
-        tk.Button(
-            disp, text="Turn off display now", command=self._do_turn_off_display,
-            font=("Segoe UI",9), bg=BG, fg=MUTED, activebackground=TRACK,
-            relief=tk.FLAT, padx=8, pady=4, cursor="hand2",
-        ).pack(anchor="w", pady=(6, 0))
-
-        # ── Timer card ─────────────────────────────────────────────────────
-        tc = tk.Frame(self.root, bg=PANEL, padx=16, pady=12); tc.pack(fill="x", padx=16, pady=(0, 10))
-        tk.Label(tc, text="TIMER", font=("Segoe UI",8,"bold"), bg=PANEL, fg=MUTED).pack(anchor="w", pady=(0,6))
-        self._timer_lbl = tk.Label(tc, text="—", font=("Segoe UI",24,"bold"), bg=PANEL, fg=TEXT)
-        self._timer_lbl.pack(anchor="w")
-        self._preset_frame = tk.Frame(tc, bg=PANEL); self._preset_frame.pack(anchor="w", pady=(8,0))
-        self._rebuild_preset_buttons()
-        # custom row
-        cr = tk.Frame(tc, bg=PANEL); cr.pack(anchor="w", pady=(6,0))
-        tk.Label(cr, text="Custom:", font=("Segoe UI",9), bg=PANEL, fg=MUTED).pack(side="left")
-        self._custom_var = tk.StringVar()
-        tk.Entry(cr, textvariable=self._custom_var, width=5,
-                 font=("Segoe UI",10), bg=BG, fg=TEXT, insertbackground=TEXT, relief=tk.FLAT, bd=4
-                 ).pack(side="left", padx=(6,4))
-        tk.Label(cr, text="min", font=("Segoe UI",9), bg=PANEL, fg=MUTED).pack(side="left")
-        tk.Button(cr, text="Set",   command=self._on_custom_timer,
-                  font=("Segoe UI",9), bg=BG, fg=TEXT, activebackground=TRACK,
-                  relief=tk.FLAT, padx=8, pady=3, cursor="hand2").pack(side="left", padx=(6,0))
-        tk.Button(cr, text="Clear", command=self._on_clear_timer,
-                  font=("Segoe UI",9), bg=BG, fg=MUTED, activebackground=TRACK,
-                  relief=tk.FLAT, padx=8, pady=3, cursor="hand2").pack(side="left", padx=(4,0))
-
-        # ── Settings card ──────────────────────────────────────────────────
-        sc = tk.Frame(self.root, bg=PANEL, padx=16, pady=12); sc.pack(fill="x", padx=16, pady=(0, 16))
-        tk.Label(sc, text="SETTINGS", font=("Segoe UI",8,"bold"), bg=PANEL, fg=MUTED).pack(anchor="w", pady=(0,6))
-
-        self._auto_start_var = tk.BooleanVar(value=self.settings.auto_start)
-        tk.Checkbutton(
-            sc, text="Auto-start caffeination on launch",
-            variable=self._auto_start_var, command=self._on_auto_start_toggle,
-            font=("Segoe UI",9), bg=PANEL, fg=TEXT,
-            selectcolor=BG, activebackground=PANEL, activeforeground=TEXT,
-        ).pack(anchor="w")
-
-        self._boot_var = tk.BooleanVar(value=self.settings.start_on_boot)
-        tk.Checkbutton(
-            sc, text="Launch app at Windows startup",
-            variable=self._boot_var, command=self._on_boot_toggle,
-            font=("Segoe UI",9), bg=PANEL, fg=TEXT,
-            selectcolor=BG, activebackground=PANEL, activeforeground=TEXT,
-        ).pack(anchor="w", pady=(4,0))
-
-        tk.Button(sc, text="Edit timer presets…", command=lambda: PresetEditor(self.root, self),
-                  font=("Segoe UI",9), bg=BG, fg=TEXT, activebackground=TRACK,
-                  relief=tk.FLAT, padx=8, pady=4, cursor="hand2").pack(anchor="w", pady=(10,0))
-
-        # ── Hotkeys card ───────────────────────────────────────────────────
-        hk = tk.Frame(self.root, bg=PANEL, padx=16, pady=12); hk.pack(fill="x", padx=16, pady=(0, 16))
-        tk.Label(hk, text="HOTKEYS", font=("Segoe UI",8,"bold"), bg=PANEL, fg=MUTED).pack(anchor="w", pady=(0,6))
-        self._hk_btns: dict[str, tk.Button] = {}
-        for name, label in [("leader", "Global prefix")] + HOTKEY_ACTIONS:
-            r = tk.Frame(hk, bg=PANEL); r.pack(fill="x", pady=(0,4))
-            tk.Label(r, text=label, font=("Segoe UI",9), bg=PANEL, fg=TEXT, width=18, anchor="w").pack(side="left")
-            b = tk.Button(r, command=lambda n=name: self._begin_capture(n),
-                          font=("Segoe UI",9), bg=BG, fg=TEXT, activebackground=TRACK,
-                          relief=tk.FLAT, padx=8, pady=3, cursor="hand2", width=12)
-            b.pack(side="left")
-            self._hk_btns[name] = b
-        tk.Label(hk, text="Prefix, then the action key — works from any app.\n"
-                          "With this window focused the action key works alone.",
-                 font=("Segoe UI",8), bg=PANEL, fg=MUTED, justify="left").pack(anchor="w", pady=(4,0))
-        self._hk_status = tk.Label(hk, text="", font=("Segoe UI",8), bg=PANEL, fg=RED, justify="left")
-        self._hk_status.pack(anchor="w")
-        self._refresh_hotkey_labels()
-
+        self._build_cat_overlay()
         self.root.bind_all("<KeyPress>", self._on_keypress)
-        self._refresh_ui()
+        self._refresh()
 
-    def _rebuild_preset_buttons(self):
-        for w in self._preset_frame.winfo_children(): w.destroy()
-        for m in self.settings.custom_timers:
-            tk.Button(self._preset_frame, text=f"{m}m", command=lambda v=m: self._start_timer(v),
-                      font=("Segoe UI",9), bg=BG, fg=TEXT, activebackground=TRACK,
-                      relief=tk.FLAT, padx=10, pady=4, cursor="hand2").pack(side="left", padx=(0,4))
-        tk.Button(self._preset_frame, text="∞", command=self._on_clear_timer,
-                  font=("Segoe UI",11), bg=BG, fg=MUTED, activebackground=TRACK,
-                  relief=tk.FLAT, padx=10, pady=4, cursor="hand2").pack(side="left")
+        ui.style_window(self.root)
+        w, h = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
+        x = (self.root.winfo_screenwidth() - w) // 2
+        y = (self.root.winfo_screenheight() - h) // 2
+        self.root.geometry(f"+{x}+{max(0, y - px(20))}")
+        self.root.deiconify()
 
-    def _refresh_ui(self):
-        color = GREEN if self.enabled else RED
-        self._pill.delete("all")
-        self._pill.create_oval(6, 6, 26, 26, fill=color, outline="")
-        self._pill.create_text(34, 16, text="ACTIVE" if self.enabled else "INACTIVE",
-                               anchor="w", fill=color, font=("Segoe UI",10,"bold"))
-        self._toggle_btn.config(
-            text="Stop Caffeination" if self.enabled else "Start Caffeination",
-            bg=RED if self.enabled else ACCENT,
-            activebackground="#e06060" if self.enabled else "#f0bc9a",
-        )
-        self._display_var.set(self.keep_display)
-        # timer display
-        with self._lock:
-            te = self.timer_end
-        if te is None:
-            self._timer_lbl.config(text="Indefinite" if self.enabled else "—")
+    def _show_page(self, name: str) -> None:
+        self._end_capture()
+        for n, page in self._pages.items():
+            (page.grid if n == name else page.grid_remove)()
+        # hold the size of the larger page, so switching never resizes the window
+        self.root.update_idletasks()
+        holder, pages = self._pages[name].master, self._pages.values()
+        holder.rowconfigure(0, minsize=max(p.winfo_reqheight() for p in pages))
+        holder.columnconfigure(0, minsize=max(px(CONTENT_W), *(p.winfo_reqwidth() for p in pages)))
+        if name == "settings":
+            self._show_presets()
+        self.root.focus_set()
+
+    def _build_main(self, parent: tk.Misc) -> tk.Frame:
+        page = tk.Frame(parent, bg=ui.BG)
+
+        head = tk.Frame(page, bg=ui.BG); head.pack(fill="x", pady=(0, px(14)))
+        tk.Label(head, image=self._photos["logo"], bg=ui.BG, bd=0).pack(side="left")
+        label(head, "Caffeinated", 16, semibold=True).pack(side="left", padx=px(10))
+        Button(head, "Settings", lambda: self._show_page("settings"), "quiet", height=30, pad=10).pack(side="right")
+
+        # Keep awake
+        card = Card(page); card.pack(fill="x"); b = card.body
+        self._status = label(b, size=13, color=ui.MUTED); self._status.pack(fill="x")
+        self._clock  = label(b, size=44, semibold=True);  self._clock.pack(fill="x", pady=(px(2), px(14)))
+        self._toggle = Button(b, "Keep awake", lambda: self._set_enabled(not self.enabled), "primary", height=48, size=14)
+        self._toggle.pack(fill="x")
+        self._presets = tk.Frame(b, bg=ui.CARD); self._presets.pack(fill="x", pady=(px(12), 0))
+        self._build_presets()
+        row = tk.Frame(b, bg=ui.CARD); row.pack(fill="x", pady=(px(8), 0))
+        self._custom = Field(row, self._start_custom, width=64); self._custom.pack(side="left")
+        label(row, "minutes", color=ui.MUTED).pack(side="left", padx=px(10))
+        Button(row, "Start timer", self._start_custom).pack(side="right")
+        self._error = label(b, size=12, color=ui.ERROR, wraplength=px(CONTENT_W - 32))
+
+        # Screens
+        card = Card(page); card.pack(fill="x", pady=(px(14), 0)); b = card.body
+        self._display_switch, self._display_note = self._switch_row(
+            b, "Keep screens on", self.settings.keep_display_on, self._set_keep_display, note=" ")
+        Button(b, "Turn screens off now", self._turn_screens_off).pack(fill="x", pady=(px(12), 0))
+
+        # Cat mode
+        card = Card(page); card.pack(fill="x", pady=(px(14), 0)); b = card.body
+        tk.Label(b, image=self._photos["cat"], bg=ui.CARD, bd=0).pack(side="left")
+        self._cat_btn = Button(b, "Turn on", lambda: self._set_cat_mode(not self._keyboard.active), min_width=84)
+        self._cat_btn.pack(side="right")
+        text = tk.Frame(b, bg=ui.CARD); text.pack(side="left", fill="x", expand=True, padx=px(12))
+        label(text, "Cat mode", 14, semibold=True).pack(fill="x")
+        label(text, "Locks the keyboard, not the mouse", 12, ui.MUTED).pack(fill="x")
+        return page
+
+    def _build_presets(self) -> None:
+        for w in self._presets.winfo_children():
+            w.destroy()
+        self._chips: dict[Optional[int], Button] = {}
+        options = [(None, "No limit")] + [(m, format_minutes(m)) for m in self.settings.custom_timers]
+        for i, (mins, text) in enumerate(options):
+            chip = Button(self._presets, text, lambda m=mins: self._start(m), size=12, height=32, pad=6)
+            chip.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else px(6), 0))
+            self._presets.columnconfigure(i, weight=1)
+            self._chips[mins] = chip
+
+    def _switch_row(self, parent, title: str, value: bool, command, note: str = "", top: int = 0):
+        row = tk.Frame(parent, bg=ui.CARD); row.pack(fill="x", pady=(px(top), 0))
+        switch = Switch(row, value, command); switch.pack(side="right")
+        text = tk.Frame(row, bg=ui.CARD); text.pack(side="left", fill="x", expand=True)
+        label(text, title, 14, semibold=bool(note)).pack(fill="x")
+        note_lbl = label(text, note, 12, ui.MUTED)
+        if note:
+            note_lbl.pack(fill="x")
+        return switch, note_lbl
+
+    def _build_settings(self, parent: tk.Misc) -> tk.Frame:
+        page = tk.Frame(parent, bg=ui.BG)
+
+        head = tk.Frame(page, bg=ui.BG); head.pack(fill="x", pady=(0, px(14)))
+        Button(head, "← Back", lambda: self._show_page("main"), "quiet", height=30, pad=10).pack(side="left")
+        label(head, "Settings", 16, semibold=True).pack(side="left", padx=px(8))
+        label(head, f"v{VERSION}", 12, ui.MUTED).pack(side="right")
+
+        card = Card(page); card.pack(fill="x"); b = card.body
+        self._switch_row(b, "Open when Windows starts", boot_startup_enabled(), set_boot_startup)
+        self._switch_row(b, "Keep awake as soon as it opens", self.settings.auto_start, self._set_auto_start, top=14)
+
+        card = Card(page); card.pack(fill="x", pady=(px(10), 0)); b = card.body
+        label(b, "Timer buttons", 14, semibold=True).pack(fill="x")
+        self._preset_note = label(b, "", 12); self._preset_note.pack(fill="x")
+        row = tk.Frame(b, bg=ui.CARD); row.pack(fill="x", pady=(px(10), 0))
+        Button(row, "Save", self._save_presets).pack(side="right", padx=(px(8), 0))
+        self._preset_field = Field(row, self._save_presets); self._preset_field.pack(side="left", fill="x", expand=True)
+        self._show_presets()
+
+        card = Card(page); card.pack(fill="x", pady=(px(10), 0)); b = card.body
+        label(b, "Shortcuts", 14, semibold=True).pack(fill="x")
+        label(b, "From any app, press the prefix, then the key. While this window is in front, "
+                 "the key works on its own.", 12, ui.MUTED, wraplength=px(CONTENT_W - 32)).pack(fill="x", pady=(0, px(8)))
+        self._hk_btns: dict[str, Button] = {}
+        for name, text in [("leader", "Prefix")] + HOTKEY_ACTIONS:
+            r = tk.Frame(b, bg=ui.CARD); r.pack(fill="x", pady=(px(6), 0))
+            label(r, text).pack(side="left")
+            btn = Button(r, "", lambda n=name: self._begin_capture(n), height=30, min_width=120)
+            btn.pack(side="right")
+            self._hk_btns[name] = btn
+        self._hk_status = label(b, "", 12, ui.ERROR, wraplength=px(CONTENT_W - 32))
+        self._hk_status.pack(fill="x", pady=(px(8), 0))
+        self._show_hotkeys()
+        return page
+
+    def _build_cat_overlay(self) -> None:
+        win = self._overlay = tk.Toplevel(self.root, bg=ui.CARD)
+        win.withdraw()
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        box = tk.Frame(win, bg=ui.CARD); box.pack(padx=px(16), pady=px(14))
+        tk.Label(box, image=self._photos["cat"], bg=ui.CARD, bd=0).pack(side="left")
+        text = tk.Frame(box, bg=ui.CARD); text.pack(side="left", padx=px(14))
+        label(text, "Keyboard locked", 14, semibold=True).pack(fill="x")
+        label(text, f"No mouse? Type “{UNLOCK_WORD}”.", 12, ui.MUTED).pack(fill="x")
+        Button(box, "Unlock", lambda: self._set_cat_mode(False), "primary", height=38).pack(side="left")
+
+        # drag anywhere but the button
+        def grab(e): self._grab = (e.x_root - win.winfo_x(), e.y_root - win.winfo_y())
+        def drag(e): win.geometry(f"+{e.x_root - self._grab[0]}+{e.y_root - self._grab[1]}")
+        for w in (win, box, text, *text.winfo_children(), box.winfo_children()[0]):
+            w.bind("<ButtonPress-1>", grab)
+            w.bind("<B1-Motion>", drag)
+
+    # ── Keep awake ─────────────────────────────────────────────────────────
+
+    def _start(self, minutes: Optional[int]) -> None:
+        self.enabled   = True
+        self.minutes   = minutes
+        self.timer_end = None if minutes is None else time.time() + minutes * 60
+        self._apply()
+
+    def _set_enabled(self, enabled: bool) -> None:
+        if enabled:
+            self._start(None)
         else:
-            rem = max(0, int(te - time.time()))
-            mm, ss = divmod(rem, 60); hh, mm = divmod(mm, 60)
-            self._timer_lbl.config(text=f"{hh}:{mm:02d}:{ss:02d}" if hh else f"{mm}:{ss:02d}")
+            self.enabled, self.minutes, self.timer_end = False, None, None
+            self._apply()
 
-    def _tick(self):
-        """1-second UI refresh + timer expiry check (main thread)."""
-        self._refresh_ui()
-        with self._lock:
-            enabled, te = self.enabled, self.timer_end
-        if enabled and te is not None and time.time() >= te:
+    def _start_custom(self) -> None:
+        mins = parse_minutes(self._custom.get())
+        if mins is None:
+            self._show_error(f"Enter a whole number of minutes from 1 to {MAX_MINUTES}.")
+            return
+        self._custom.set("")
+        self.root.focus_set()
+        self._start(mins)
+
+    def _apply(self) -> None:
+        """Push the current state to Windows, then to the window and tray."""
+        self._show_error("")
+        try:
+            self._awake.set(system=self.enabled,
+                            display=self.enabled and self.settings.keep_display_on and not self._blanked)
+        except OSError as e:
+            self._show_error(f"Windows refused the request: {e.strerror or e}")
+        self._refresh()
+
+    def _show_error(self, msg: str) -> None:
+        self._error.config(text=msg)
+        if msg:
+            self._error.pack(fill="x", pady=(px(8), 0))
+        else:
+            self._error.pack_forget()
+
+    def _tick(self) -> None:
+        if self.enabled and self.timer_end is not None and time.time() >= self.timer_end:
             self._set_enabled(False)
-            messagebox.showinfo(APP_NAME, "Timer finished — caffeination stopped.")
+            # a tray notice, not a dialog: a dialog would sit there blocking the app
+            self._tray.notify("Your PC can go to sleep again.", "Timer finished")
+        if self._blanked and self._blank_tick is not None and last_input_tick() != self._blank_tick:
+            self._blanked = False                 # the user is back
+            self._apply()
+        self._refresh()
         self.root.after(1000, self._tick)
 
-    # ── GUI handlers ───────────────────────────────────────────────────────
+    # ── Screens ────────────────────────────────────────────────────────────
 
-    def _on_toggle(self):
-        self._set_enabled(not self.enabled)
-
-    def _on_display_toggle(self):
-        self.keep_display = self._display_var.get()
-        self._resume_display_flag()
-        self.settings.keep_display_on = self.keep_display
+    def _set_keep_display(self, on: bool) -> None:
+        self.settings.keep_display_on = on
         self.settings.save()
-        if self.enabled: self._apply_power_state()
-        self._update_tray()
+        self._blanked = False
+        self._apply()
 
-    def _on_custom_timer(self):
-        raw = self._custom_var.get().strip()
-        try:   mins = int(raw)
-        except ValueError:
-            messagebox.showwarning(APP_NAME, "Enter a whole number of minutes.", parent=self.root); return
-        if not 1 <= mins <= 1440:
-            messagebox.showwarning(APP_NAME, "Duration must be 1–1440 minutes.", parent=self.root); return
-        self._start_timer(mins)
+    def _turn_screens_off(self) -> None:
+        self._blanked, self._blank_tick = True, None
+        self._apply()
+        # Wait for the click or key press that got us here to finish, or its release
+        # wakes the screens; then start watching for the user's return.
+        hwnd = int(self.root.wm_frame(), 16)
+        self.root.after(800, lambda: turn_off_display(hwnd))
+        self.root.after(2300, self._watch_for_return)
 
-    def _on_clear_timer(self):
-        with self._lock: self.timer_end = None
-        if not self.enabled: self._set_enabled(True)
-        self._refresh_ui(); self._update_tray()
+    def _watch_for_return(self) -> None:
+        self._blank_tick = last_input_tick()
 
-    def _do_turn_off_display(self):
-        """Blank the monitor (main thread). Shared by button, tray item and hotkey."""
-        if self.keep_display:
-            # drop ES_DISPLAY_REQUIRED until the user returns, else Windows re-lights the screen
-            with self._lock:
-                self._display_suppressed = True
-                self._display_off_tick   = last_input_tick()
-            if self.enabled: self._apply_power_state()
-        # 800 ms delay so the click/key release doesn't immediately re-wake the display
-        self.root.after(800, turn_off_display)
+    # ── Cat mode ───────────────────────────────────────────────────────────
 
-    def _resume_display_flag(self):
-        with self._lock:
-            self._display_suppressed = False
+    def _set_cat_mode(self, on: bool) -> None:
+        if on == self._keyboard.active:
+            return
+        if on:
+            self._end_capture()
+            if not self._keyboard.start():
+                self._keyboard.stop()
+                self._show_error("Windows didn't allow the keyboard to be locked.")
+                return
+            self._prev_window = _user32.GetForegroundWindow()
+            self._show_overlay()
+        else:
+            self._keyboard.stop()
+            self._overlay.withdraw()
+            if self._prev_window:
+                _user32.SetForegroundWindow(self._prev_window)
+        self._refresh()
+        self._tray.icon = make_cat(64) if on else make_logo(64)
 
-    # ── Hotkeys ────────────────────────────────────────────────────────────
+    def _show_overlay(self) -> None:
+        win = self._overlay
+        win.update_idletasks()
+        left, top, right, _ = pointer_work_area(*win.winfo_pointerxy())
+        win.geometry(f"+{left + (right - left - win.winfo_reqwidth()) // 2}+{top + px(24)}")
+        win.deiconify()
+        ui.style_window(win, rounded=True)
+        win.lift()
+        # Take focus: Windows doesn't let us filter keys aimed at an admin window
+        win.focus_force()
 
-    def _run_action(self, name: str):
-        if   name == "quit":        self._quit()
-        elif name == "display_off": self._do_turn_off_display()
-        elif name == "toggle":      self._set_enabled(not self.enabled)
+    # ── Shortcuts ──────────────────────────────────────────────────────────
+
+    def _run_action(self, name: str) -> None:
+        {"quit":        self._quit,
+         "display_off": self._turn_screens_off,
+         "toggle":      lambda: self._set_enabled(not self.enabled),
+         "cat_mode":    lambda: self._set_cat_mode(True)}[name]()
 
     def _on_keypress(self, event):
         """Plain action keys while the window is focused (no prefix needed)."""
         if self._capturing is not None:
             return self._on_capture_key(event)
-        if isinstance(event.widget, (tk.Entry, tk.Text)):
-            return
-        if event.state & (TK_CTRL | TK_ALT):
-            return
+        if isinstance(event.widget, tk.Entry) or event.state & (TK_CTRL | TK_ALT):
+            return None
         key = _event_key(event)
-        if key is None:
-            return
         for name, k in self.settings.hotkeys.items():
             if k == key:
-                self._run_action(name); return "break"
+                self._run_action(name)
+                return "break"
+        return None
 
-    def _refresh_hotkey_labels(self):
-        self._hk_btns["leader"].config(
-            text=format_combo(self.settings.hotkey_leader) if self.settings.hotkey_leader else "(disabled)")
+    def _show_hotkeys(self) -> None:
+        leader = self.settings.hotkey_leader
+        self._hk_btns["leader"].set(format_combo(leader) if leader else "None", "normal")
         for name, _ in HOTKEY_ACTIONS:
-            self._hk_btns[name].config(text=format_key(self.settings.hotkeys.get(name, "")))
+            self._hk_btns[name].set(format_key(self.settings.hotkeys[name]), "normal")
 
-    def _begin_capture(self, name: str):
-        if self._capturing is not None:
-            self._end_capture()
+    def _begin_capture(self, name: str) -> None:
+        self._end_capture()
         self._capturing = name
-        self._hk_btns[name].config(text="Press keys…", fg=ACCENT)
+        self._hotkeys.rebind()
+        self._hk_btns[name].set("Press a key…", "primary")
         self.root.focus_set()
 
-    def _end_capture(self):
-        if self._capturing is not None:
-            self._hk_btns[self._capturing].config(fg=TEXT)
+    def _end_capture(self, error: str = "") -> None:
+        if self._capturing is None:
+            return
         self._capturing = None
-        self._refresh_hotkey_labels()
+        self._show_hotkeys()
+        self._hotkeys.rebind()
+        if error:                                 # after the rebind has cleared the line
+            self.root.after(150, lambda: self._hk_status.config(text=error))
 
     def _on_capture_key(self, event):
         name = self._capturing
-        if event.keysym in ("Control_L","Control_R","Alt_L","Alt_R","Shift_L","Shift_R","Win_L","Win_R"):
-            return "break"                       # wait for the non-modifier key
+        if event.keysym in ("Control_L", "Control_R", "Alt_L", "Alt_R", "Shift_L", "Shift_R", "Win_L", "Win_R"):
+            return "break"                        # wait for the non-modifier key
+        key, error = _event_key(event), ""
         if event.keysym == "Escape":
-            self._end_capture(); return "break"
-        key = _event_key(event)
-        if key is None:
-            messagebox.showwarning(APP_NAME, "Use a letter, digit, punctuation key or F1–F12.", parent=self.root)
-            self._end_capture(); return "break"
-        if name == "leader":
-            mods = [m for flag, m in ((TK_CTRL,"ctrl"), (TK_ALT,"alt"), (TK_SHIFT,"shift")) if event.state & flag]
-            if not mods:
-                messagebox.showwarning(APP_NAME, "The global prefix needs a modifier (Ctrl, Alt or Shift),\n"
-                                                 "otherwise it would hijack that key in every app.", parent=self.root)
-                self._end_capture(); return "break"
-            self.settings.hotkey_leader = "+".join(mods + [key])
+            pass
+        elif key is None:
+            error = "Use a letter, digit, punctuation key or F1–F12."
+        elif name == "leader":
+            mods = [m for flag, m in ((TK_CTRL, "ctrl"), (TK_ALT, "alt"), (TK_SHIFT, "shift")) if event.state & flag]
+            if mods:
+                self.settings.hotkey_leader = "+".join(mods + [key])
+            else:
+                error = "The prefix needs Ctrl, Alt or Shift, or that key would stop working in every app."
+        elif any(k == key and n != name for n, k in self.settings.hotkeys.items()):
+            error = f"{format_key(key)} is already used by another shortcut."
         else:
-            if any(k == key and n != name for n, k in self.settings.hotkeys.items()):
-                messagebox.showwarning(APP_NAME, f"'{format_key(key)}' is already used by another action.", parent=self.root)
-                self._end_capture(); return "break"
             self.settings.hotkeys[name] = key
         self.settings.save()
-        self._end_capture()
-        self._hotkeys.rebind()
+        self._end_capture(error)
         return "break"
 
-    def _set_hotkey_status(self, msg: Optional[str]):
-        self._hk_status.config(text=msg or "")
+    # ── Settings page ──────────────────────────────────────────────────────
 
-    def _on_auto_start_toggle(self):
-        self.settings.auto_start = self._auto_start_var.get()
+    def _set_auto_start(self, on: bool) -> None:
+        self.settings.auto_start = on
         self.settings.save()
 
-    def _on_boot_toggle(self):
-        self.settings.start_on_boot = self._boot_var.get()
+    def _show_presets(self, note: str = "", color: str = ui.MUTED) -> None:
+        self._preset_note.config(text=note or f"Up to {MAX_PRESETS}, in minutes, separated by commas", fg=color)
+        if color == ui.MUTED:
+            self._preset_field.set(", ".join(map(str, self.settings.custom_timers)))
+
+    def _save_presets(self) -> None:
+        parts  = [p for p in re.split(r"[,;\s]+", self._preset_field.get()) if p]
+        timers = list(dict.fromkeys(parse_minutes(p) for p in parts))
+        if not timers or None in timers or len(timers) > MAX_PRESETS:
+            self._show_presets(f"Enter 1 to {MAX_PRESETS} whole numbers, each up to {MAX_MINUTES}", ui.ERROR)
+            return
+        self.settings.custom_timers = timers
         self.settings.save()
-        set_boot_startup(self.settings.start_on_boot)
+        self._build_presets()
+        self._refresh()
+        self._show_presets("Saved")
+        self.root.focus_set()
 
-    # ── Core state ─────────────────────────────────────────────────────────
+    # ── Refresh ────────────────────────────────────────────────────────────
 
-    def _set_enabled(self, enabled: bool):
-        with self._lock:
-            self.enabled = enabled
-            if not enabled: self.timer_end = None
-        self._apply_power_state()
-        self._refresh_ui()
-        self._update_tray()
+    def _remaining(self) -> Optional[int]:
+        return None if self.timer_end is None else max(0, int(self.timer_end - time.time() + 0.999))
 
-    def _start_timer(self, minutes: int):
-        with self._lock:
-            self.enabled   = True
-            self.timer_end = time.time() + minutes * 60
-        self._apply_power_state()
-        self._refresh_ui()
-        self._update_tray()
+    def _refresh(self) -> None:
+        """Make the window and tray match the state. Cheap; runs every second."""
+        on, left = self.enabled, self._remaining()
+        self._status.config(text="Keeping your PC awake" if on else "Your PC can sleep as usual",
+                            fg=ui.ACCENT if on else ui.MUTED)
+        self._clock.config(text="Off" if not on else "On" if left is None else format_clock(left))
+        self._toggle.set("Stop" if on else "Keep awake", "normal" if on else "primary")
+        for mins, chip in self._chips.items():
+            chip.set(kind="primary" if on and mins == self.minutes else "normal")
+        self._display_switch.set(self.settings.keep_display_on)
+        self._display_note.config(text=self._screens_note())
+        self._cat_btn.set("Turn off" if self._keyboard.active else "Turn on")
+        self._refresh_tray(left)
 
-    def _apply_power_state(self):
-        try:
-            if self.enabled: set_awake(keep_display_on=self.keep_display and not self._display_suppressed)
-            else:            clear_awake()
-        except Exception as e:
-            try: clear_awake()
-            except Exception: pass
-            messagebox.showwarning(APP_NAME, f"Failed to set keep-awake state:\n{e}")
+    def _screens_note(self) -> str:
+        if self.settings.keep_display_on:
+            return "Screens stay lit while your PC is kept awake" if self.enabled else "Applies once you press Keep awake"
+        secs = display_timeout_seconds()
+        if secs is None:
+            return "Windows decides when they turn off"
+        if secs == 0:
+            return "Windows is set to never turn them off"
+        n, unit = (secs // 60, "minute") if secs >= 60 else (secs, "second")
+        return f"Windows turns them off after {n} idle {unit}{'' if n == 1 else 's'}"
 
     # ── Tray ───────────────────────────────────────────────────────────────
 
-    def _build_tray(self):
+    def _build_tray(self) -> None:
+        def on_ui(fn: Callable, *args):
+            return lambda *_: self._post(fn, *args)
+        self._tray_state = None
         self._tray = pystray.Icon(
             name=APP_NAME, icon=make_logo(64), title=APP_NAME,
             menu=pystray.Menu(
-                Item("Open", self._tray_open, default=True),
-                Item(lambda i: "✅ Stop" if self.enabled else "☕ Start", self._tray_toggle),
-                Item("Keep screen on", self._tray_toggle_display, checked=lambda _: self.keep_display),
-                Item("Turn off display", lambda *_: self.root.after(0, self._do_turn_off_display)),
+                Item("Open", on_ui(self._open), default=True),
+                Item("Keep awake", on_ui(lambda: self._set_enabled(not self.enabled)), checked=lambda _: self.enabled),
+                Item("Keep screens on", on_ui(lambda: self._set_keep_display(not self.settings.keep_display_on)),
+                     checked=lambda _: self.settings.keep_display_on),
+                Item("Turn screens off now", on_ui(self._turn_screens_off)),
+                Item("Cat mode", on_ui(lambda: self._set_cat_mode(not self._keyboard.active)),
+                     checked=lambda _: self._keyboard.active),
                 pystray.Menu.SEPARATOR,
-                Item("Quit", self._quit),
+                Item("Quit", on_ui(self._quit)),
             ),
         )
 
-    def _update_tray(self):
-        try: self._tray.update_menu()
-        except Exception: pass
+    def _refresh_tray(self, left: Optional[int]) -> None:
+        if not hasattr(self, "_tray"):
+            return                                # first refresh, tray not built yet
+        mins  = None if left is None else (left + 59) // 60
+        state = (self.enabled, mins, self.settings.keep_display_on, self._keyboard.active)
+        if state == self._tray_state:
+            return
+        self._tray_state = state
+        text = "Off" if not self.enabled else "Keeping awake" if mins is None else f"Keeping awake, {mins} min left"
+        self._tray.title = f"{APP_NAME}\n{text}" + ("\nKeyboard locked" if self._keyboard.active else "")
+        self._tray.update_menu()
 
-    def _tray_open(self, *_):
-        self.root.after(0, self.root.deiconify)
-
-    def _tray_toggle(self, *_):
-        self.root.after(0, lambda: self._set_enabled(not self.enabled))
-
-    def _tray_toggle_display(self, *_):
-        def _do():
-            self.keep_display = not self.keep_display
-            self._resume_display_flag()
-            self._display_var.set(self.keep_display)
-            self.settings.keep_display_on = self.keep_display
-            self.settings.save()
-            if self.enabled: self._apply_power_state()
-            self._update_tray()
-        self.root.after(0, _do)
-
-    def _tooltip(self) -> str:
-        with self._lock:
-            en, kd, te = self.enabled, self.keep_display, self.timer_end
-        if not en: return f"{APP_NAME}\nStatus: OFF"
-        disp = "display ON" if kd else "display can sleep"
-        if te is None: return f"{APP_NAME}\nON · {disp} · indefinite"
-        rem = max(0, int(te - time.time()))
-        mm, ss = divmod(rem, 60); hh, mm = divmod(mm, 60)
-        t = f"{hh}:{mm:02d}:{ss:02d}" if hh else f"{mm}:{ss:02d}"
-        return f"{APP_NAME}\nON · {disp} · {t} remaining"
-
-    # ── Heartbeat (background thread — power state only) ───────────────────
-
-    def _heartbeat_loop(self):
-        """Re-assert (or clear) SetThreadExecutionState every 20 s from this thread.
-        SetThreadExecutionState is per-thread, so this thread must explicitly clear
-        its own flag when the user stops — the main thread's clear_awake() call alone
-        is not enough."""
-        while not self._stop.is_set():
-            with self._lock:
-                if self._display_suppressed and last_input_tick() != self._display_off_tick:
-                    self._display_suppressed = False   # user is back — display flag resumes
-                en = self.enabled
-                kd = self.keep_display and not self._display_suppressed
-            try:
-                if en: set_awake(keep_display_on=kd)
-                else:  clear_awake()
-            except Exception: pass
-            try: self._tray.title = self._tooltip()
-            except Exception: pass
-            self._stop.wait(20)
+    def _open(self) -> None:
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
 
     # ── Lifecycle ──────────────────────────────────────────────────────────
 
-    def _quit(self, *_):
-        self._stop.set()
-        try: self._hotkeys.stop()
-        except Exception: pass
-        try: clear_awake()
-        except Exception: pass
+    def _quit(self) -> None:
+        self._keyboard.stop()
+        self._hotkeys.stop()
+        self._awake.close()
         self._tray.stop()
-        self.root.after(0, self.root.destroy)
+        self.root.destroy()
 
-    def run(self):
-        if not sys.platform.startswith("win"):
-            print("Windows only. Exiting."); return
+    def _on_started(self) -> None:
+        # These threads call back into Tk, which only works once mainloop is running
+        self._tray_thread = threading.Thread(target=self._tray.run, daemon=True, name="tray")
+        self._tray_thread.start()
+        self._hotkeys.start()
+        self._instance.watch(lambda: self._post(self._open))
+        if self.settings.auto_start:
+            self._start(None)
+        self._tick()
 
-        photos = [ImageTk.PhotoImage(make_logo(sz)) for sz in (16, 32, 48, 64, 128, 256)]
-        self.root.iconphoto(True, *photos); self.root._icon_photos = photos
-        self._icon_img = ImageTk.PhotoImage(make_logo(32))
-        self._icon_lbl.config(image=self._icon_img)
-
-        threading.Thread(target=self._tray.run, daemon=True).start()
+    def run(self) -> None:
+        self.root.after(0, self._on_started)
         self.root.mainloop()
+        self._tray_thread.join(2)                 # let it remove the tray icon
+
+
+def main() -> None:
+    instance = SingleInstance()
+    if instance.is_first:
+        CaffeinatedApp(instance).run()
+    else:
+        instance.notify_first()
 
 
 if __name__ == "__main__":
-    CaffeinatedApp().run()
+    main()

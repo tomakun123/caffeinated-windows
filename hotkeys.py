@@ -29,8 +29,8 @@ _MOD_LABEL = [(MOD_CONTROL, "Ctrl"), (MOD_ALT, "Alt"), (MOD_SHIFT, "Shift"), (MO
 
 _is_win = sys.platform.startswith("win")
 if _is_win:
-    _user32   = ctypes.windll.user32
-    _kernel32 = ctypes.windll.kernel32
+    _user32   = ctypes.WinDLL("user32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _user32.RegisterHotKey.argtypes     = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
     _user32.UnregisterHotKey.argtypes   = [wintypes.HWND, ctypes.c_int]
     _user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -191,7 +191,7 @@ class HotkeyThread(threading.Thread):
         if ok:
             self._on_status(None)
         else:
-            err = _kernel32.GetLastError()
+            err = ctypes.get_last_error()
             self._on_status("Prefix is already in use by another app"
                             if err == ERROR_HOTKEY_ALREADY_REGISTERED
                             else f"Could not register prefix (error {err})")

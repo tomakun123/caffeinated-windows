@@ -87,6 +87,29 @@ def make_logo(size: int) -> Image.Image:
     return img.resize((size, size), Image.LANCZOS)
 
 
+def make_cat(size: int) -> Image.Image:
+    """Cat-mode badge: a dozing white cat on the same amber background."""
+    small = size <= 24
+    px = size * SS
+    u = px / 64.0
+
+    img = _gradient_badge(px, int(14 * u), inner_edge=not small)
+    d = ImageDraw.Draw(img)
+
+    # ── ears + head ────────────────────────────────────────────────────────
+    d.polygon([(12 * u, 12 * u), (12 * u, 36 * u), (31 * u, 21 * u)], fill=WHITE)
+    d.polygon([(52 * u, 12 * u), (52 * u, 36 * u), (33 * u, 21 * u)], fill=WHITE)
+    d.ellipse([10 * u, 18 * u, 54 * u, 54 * u], fill=WHITE)
+
+    # ── closed eyes, nose ──────────────────────────────────────────────────
+    w = int((5 if small else 3) * u)
+    for x in (22 * u, 42 * u):
+        d.arc([x - 5 * u, 29 * u, x + 5 * u, 38 * u], start=10, end=170, fill=BOLT, width=w)
+    d.polygon([(29 * u, 41 * u), (35 * u, 41 * u), (32 * u, 45 * u)], fill=BOLT)
+
+    return img.resize((size, size), Image.LANCZOS)
+
+
 def main() -> None:
     root = Path(__file__).resolve().parent
     sizes = [16, 24, 32, 48, 64, 128, 256]
