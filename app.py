@@ -2,15 +2,15 @@
 Caffeinated (Win) — keep your Windows PC awake.
 Main window + system tray. Settings persist between sessions.
 
-All state lives on the Tk thread. The tray, hotkey and keyboard-hook threads only
-ever hand work over with root.after().
+All state lives on the Tk thread. The tray, hotkey, keyboard-hook and phone-remote
+threads only ever hand work over with root.after().
 """
 from __future__ import annotations
-import ctypes, json, os, re, sys, threading, time, winreg
+import ctypes, json, os, re, socket, sys, threading, time, winreg
 from ctypes import wintypes
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 import tkinter as tk
 import pystray
 from pystray import MenuItem as Item
@@ -19,12 +19,15 @@ from PIL import ImageTk
 import ui
 from catmode import KeyboardLock, UNLOCK_WORD
 from hotkeys import HotkeyThread, parse_combo, is_valid_key, vk_to_key, format_combo, format_key
-from keepAwake import AwakeRequest, turn_off_display, last_input_tick, display_timeout_seconds
+from keepAwake import (AwakeRequest, DisplayWatcher, turn_off_display, turn_on_display,
+                       display_timeout_seconds)
 from logo import make_logo, make_cat
+from qr import qr_image
+from remote import PORT, RemoteServer, lan_address, new_token
 from ui import px, label, Button, Card, Field, Switch
 
 APP_NAME    = "Caffeinated (Win)"
-VERSION     = "1.2.0"
+VERSION     = "1.3.0"
 APP_REG_KEY = "CaffeinatedWin"          # same value name the installer writes
 CONFIG_DIR  = Path(os.environ.get("APPDATA", Path.home())) / "caffeinated-windows"
 CONFIG_FILE = CONFIG_DIR / "settings.json"
@@ -61,6 +64,8 @@ class Settings:
     custom_timers:   list[int] = field(default_factory=lambda: list(DEFAULT_TIMERS))
     hotkey_leader:   str       = DEFAULT_LEADER      # global chord prefix; "" disables
     hotkeys:         dict      = field(default_factory=lambda: dict(DEFAULT_HOTKEYS))
+    remote_on:       bool      = False
+    remote_token:    str       = field(default_factory=new_token)    # secret part of the phone's link
 
     def save(self) -> None:
         try:
@@ -80,12 +85,17 @@ class Settings:
             leader = d.get("hotkey_leader", DEFAULT_LEADER)
             if not isinstance(leader, str) or (leader and parse_combo(leader) is None):
                 leader = DEFAULT_LEADER
+            token = d.get("remote_token")
+            if not isinstance(token, str) or not re.fullmatch(r"[\w-]{22}", token, re.ASCII):
+                token = new_token()
             return cls(
                 auto_start      = bool(d.get("auto_start", False)),
                 keep_display_on = bool(d.get("keep_display_on", False)),
                 custom_timers   = timers[:MAX_PRESETS] or list(DEFAULT_TIMERS),
                 hotkey_leader   = leader,
                 hotkeys         = _load_hotkeys(d.get("hotkeys")),
+                remote_on       = bool(d.get("remote_on", False)),
+                remote_token    = token,
             )
         except (OSError, ValueError, TypeError, AttributeError):
             return cls()
@@ -206,9 +216,10 @@ class CaffeinatedApp:
         self.minutes:   Optional[int]   = None    # chosen duration; None = until stopped
         self.timer_end: Optional[float] = None
         # Set while the screens were turned off on purpose: the keep-screens-on
-        # request is dropped until the user is back, else it would light them again.
+        # request is dropped until they come back on, else it would light them again.
         self._blanked    = False
-        self._blank_tick: Optional[int] = None
+        self._screens_on: Optional[bool] = None   # as reported by Windows; None = unknown
+        self._blank_jobs: list[str] = []          # pending root.after ids
         self._capturing:  Optional[str] = None    # hotkey row waiting for a key
         self._prev_window = None                  # had focus before cat mode
 
@@ -222,6 +233,11 @@ class CaffeinatedApp:
             on_action=lambda name: self._post(self._run_action, name),
             on_status=lambda msg: self._post(self._hk_status.config, text=msg or ""),
         )
+        self._remote = RemoteServer(
+            get_token=lambda: self.settings.remote_token,
+            get_state=lambda: self._call(self._remote_state),
+            run=self._remote_run,
+        )
         self._build_window()
         self._build_tray()
 
@@ -231,6 +247,17 @@ class CaffeinatedApp:
             self.root.after(0, lambda: fn(*args, **kw))
         except (RuntimeError, tk.TclError):
             pass                                  # shutting down
+
+    def _call(self, fn: Callable[[], Any]) -> Any:
+        """Run fn on the Tk thread and wait for its result. Not for use on that thread."""
+        done, result = threading.Event(), []
+        def run():
+            result.append(fn())
+            done.set()
+        self._post(run)
+        if not done.wait(3):
+            raise TimeoutError
+        return result[0]
 
     # ── Window ─────────────────────────────────────────────────────────────
 
@@ -252,7 +279,8 @@ class CaffeinatedApp:
         holder = tk.Frame(self.root, bg=ui.BG)
         holder.pack(padx=px(16), pady=px(16))
         holder.columnconfigure(0, minsize=px(CONTENT_W))
-        self._pages = {"main": self._build_main(holder), "settings": self._build_settings(holder)}
+        self._pages = {"main": self._build_main(holder), "settings": self._build_settings(holder),
+                       "phone": self._build_phone(holder)}
         for page in self._pages.values():
             page.grid(row=0, column=0, sticky="nsew")
         self._show_page("main")
@@ -288,6 +316,7 @@ class CaffeinatedApp:
         tk.Label(head, image=self._photos["logo"], bg=ui.BG, bd=0).pack(side="left")
         label(head, "Caffeinated", 16, semibold=True).pack(side="left", padx=px(10))
         Button(head, "Settings", lambda: self._show_page("settings"), "quiet", height=30, pad=10).pack(side="right")
+        Button(head, "Phone", lambda: self._show_page("phone"), "quiet", height=30, pad=10).pack(side="right")
 
         # Keep awake
         card = Card(page); card.pack(fill="x"); b = card.body
@@ -376,6 +405,32 @@ class CaffeinatedApp:
         self._show_hotkeys()
         return page
 
+    def _build_phone(self, parent: tk.Misc) -> tk.Frame:
+        page = tk.Frame(parent, bg=ui.BG)
+
+        head = tk.Frame(page, bg=ui.BG); head.pack(fill="x", pady=(0, px(14)))
+        Button(head, "← Back", lambda: self._show_page("main"), "quiet", height=30, pad=10).pack(side="left")
+        label(head, "Phone remote", 16, semibold=True).pack(side="left", padx=px(8))
+
+        card = Card(page); card.pack(fill="x"); b = card.body
+        self._remote_switch, self._remote_note = self._switch_row(
+            b, "Control this PC from your phone", self.settings.remote_on, self._set_remote, note=" ")
+        self._remote_error = label(b, "", 12, ui.ERROR, wraplength=px(CONTENT_W - 32))
+
+        self._pair_card = Card(page); b = self._pair_card.body
+        self._qr_lbl, self._qr_url = tk.Label(b, bg=ui.CARD, bd=0), None
+        self._qr_lbl.pack(pady=(0, px(12)))
+        for step in ("1.  Put your phone on the same network as this PC.",
+                     "2.  Scan the code with its camera and open the link.",
+                     "3.  Add the page to your home screen."):
+            label(b, step).pack(fill="x", pady=(0, px(4)))
+        label(b, "Page won't load? Allow Caffeinated in Windows Firewall. Stopped working later? Scan again, as "
+                 "this PC's address may have changed.", 12, ui.MUTED, wraplength=px(CONTENT_W - 32)
+              ).pack(fill="x", pady=(px(6), px(12)))
+        Button(b, "Disconnect all phones", self._reset_remote).pack(fill="x")
+        label(b, "Makes a new code. The old link stops working.", 12, ui.MUTED).pack(fill="x", pady=(px(6), 0))
+        return page
+
     def _build_cat_overlay(self) -> None:
         win = self._overlay = tk.Toplevel(self.root, bg=ui.CARD)
         win.withdraw()
@@ -441,9 +496,6 @@ class CaffeinatedApp:
             self._set_enabled(False)
             # a tray notice, not a dialog: a dialog would sit there blocking the app
             self._tray.notify("Your PC can go to sleep again.", "Timer finished")
-        if self._blanked and self._blank_tick is not None and last_input_tick() != self._blank_tick:
-            self._blanked = False                 # the user is back
-            self._apply()
         self._refresh()
         self.root.after(1000, self._tick)
 
@@ -452,20 +504,40 @@ class CaffeinatedApp:
     def _set_keep_display(self, on: bool) -> None:
         self.settings.keep_display_on = on
         self.settings.save()
-        self._blanked = False
+        self._cancel_blank()
         self._apply()
+
+    def _cancel_blank(self) -> None:
+        for job in self._blank_jobs:
+            self.root.after_cancel(job)
+        self._blank_jobs, self._blanked = [], False
 
     def _turn_screens_off(self) -> None:
-        self._blanked, self._blank_tick = True, None
+        self._cancel_blank()
+        self._blanked = True
         self._apply()
         # Wait for the click or key press that got us here to finish, or its release
-        # wakes the screens; then start watching for the user's return.
+        # wakes the screens.
         hwnd = int(self.root.wm_frame(), 16)
-        self.root.after(800, lambda: turn_off_display(hwnd))
-        self.root.after(2300, self._watch_for_return)
+        self._blank_jobs = [self.root.after(800, lambda: turn_off_display(hwnd)),
+                            self.root.after(6000, self._check_blanked)]
 
-    def _watch_for_return(self) -> None:
-        self._blank_tick = last_input_tick()
+    def _turn_screens_on(self) -> None:
+        self._cancel_blank()
+        turn_on_display()
+        self._apply()
+
+    def _check_blanked(self) -> None:
+        if self._blanked and self._screens_on:    # still on, and never went off in between
+            self._cancel_blank()
+            self._apply()
+            self._show_error("Windows didn't turn the screens off.")
+
+    def _on_screens_changed(self, on: bool) -> None:
+        came_on, self._screens_on = on and self._screens_on is False, on
+        if came_on and self._blanked:             # the user is back
+            self._cancel_blank()
+            self._apply()
 
     # ── Cat mode ───────────────────────────────────────────────────────────
 
@@ -498,6 +570,73 @@ class CaffeinatedApp:
         win.lift()
         # Take focus: Windows doesn't let us filter keys aimed at an admin window
         win.focus_force()
+
+    # ── Phone remote ───────────────────────────────────────────────────────
+
+    def _set_remote(self, on: bool) -> None:
+        self.settings.remote_on = on
+        self.settings.save()
+        self._apply_remote()
+
+    def _apply_remote(self) -> None:
+        error = ""
+        if self.settings.remote_on:
+            try:
+                self._remote.start()
+            except OSError:
+                error = f"Another program is using port {PORT}, which the remote needs. Close it, then try again."
+        else:
+            self._remote.stop()
+        self._remote_error.config(text=error)
+        if error:
+            self._remote_error.pack(fill="x", pady=(px(8), 0))
+        else:
+            self._remote_error.pack_forget()
+        self._refresh_remote()
+
+    def _reset_remote(self) -> None:
+        self.settings.remote_token = new_token()
+        self.settings.save()
+        self._remote.last_seen = None
+        self._refresh_remote()
+
+    def _refresh_remote(self) -> None:
+        on, ip = self._remote.active, lan_address() if self._remote.active else None
+        self._remote_switch.set(on)
+        seen = self._remote.last_seen
+        self._remote_note.config(text="Off, nothing can connect" if not on
+                                 else "This PC isn't on a network" if ip is None
+                                 else "Phone connected" if seen and time.monotonic() - seen < 10
+                                 else "Ready for your phone")
+        url = f"http://{ip}:{PORT}/r/{self.settings.remote_token}/" if ip else None
+        if url == self._qr_url:
+            return
+        self._qr_url = url
+        if url:
+            self._photos["qr"] = ImageTk.PhotoImage(qr_image(url, px(210)))
+            self._qr_lbl.config(image=self._photos["qr"])
+            self._pair_card.pack(fill="x", pady=(px(10), 0))
+        else:
+            self._pair_card.pack_forget()
+
+    def _remote_state(self) -> dict:
+        return {"pc": socket.gethostname(), "awake": self.enabled, "minutes": self.minutes, "left": self._remaining(),
+                "screens": None if self._screens_on is None else "on" if self._screens_on else "off",
+                "cat": self._keyboard.active, "presets": self.settings.custom_timers}
+
+    def _remote_run(self, action: str, value: object) -> bool:
+        """Called from a server thread with untrusted input: accept only known actions."""
+        if action == "awake" and (value is None or type(value) is int and 1 <= value <= MAX_MINUTES):
+            job = lambda: self._start(value)
+        elif action == "cat" and type(value) is bool:
+            job = lambda: self._set_cat_mode(value)
+        elif action in ("stop", "screens_off", "screens_on") and value is None:
+            job = {"stop": lambda: self._set_enabled(False), "screens_off": self._turn_screens_off,
+                   "screens_on": self._turn_screens_on}[action]
+        else:
+            return False
+        self._call(job)
+        return True
 
     # ── Shortcuts ──────────────────────────────────────────────────────────
 
@@ -606,6 +745,7 @@ class CaffeinatedApp:
         self._display_switch.set(self.settings.keep_display_on)
         self._display_note.config(text=self._screens_note())
         self._cat_btn.set("Turn off" if self._keyboard.active else "Turn on")
+        self._refresh_remote()
         self._refresh_tray(left)
 
     def _screens_note(self) -> str:
@@ -660,6 +800,7 @@ class CaffeinatedApp:
     # ── Lifecycle ──────────────────────────────────────────────────────────
 
     def _quit(self) -> None:
+        self._remote.stop()
         self._keyboard.stop()
         self._hotkeys.stop()
         self._awake.close()
@@ -672,6 +813,8 @@ class CaffeinatedApp:
         self._tray_thread.start()
         self._hotkeys.start()
         self._instance.watch(lambda: self._post(self._open))
+        self._watcher = DisplayWatcher(lambda on: self._post(self._on_screens_changed, on))
+        self._apply_remote()
         if self.settings.auto_start:
             self._start(None)
         self._tick()
