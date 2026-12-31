@@ -2,10 +2,10 @@
 Global hotkeys via RegisterHotKey (pure ctypes, no extra dependencies).
 
 Chord model: a *leader* combo (e.g. Ctrl+/) is registered permanently. When it
-fires, each action key (e.g. q / d / c) is registered *unmodified* for a short
+fires, each action key (e.g. q / a / s) is registered *unmodified* for a short
 window, so the next keypress is swallowed system-wide and mapped to an action.
 After the window expires (or a key is pressed) the action keys are released and
-typing q/d/c elsewhere behaves normally again.
+typing q/a/s elsewhere behaves normally again.
 """
 from __future__ import annotations
 import ctypes

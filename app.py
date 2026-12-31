@@ -27,7 +27,7 @@ from remote import PORT, RemoteServer, lan_address, new_token
 from ui import px, label, Button, Card, Field, Switch
 
 APP_NAME    = "Caffeinated (Win)"
-VERSION     = "1.3.0"
+VERSION     = "1.3.1"
 APP_REG_KEY = "CaffeinatedWin"          # same value name the installer writes
 CONFIG_DIR  = Path(os.environ.get("APPDATA", Path.home())) / "caffeinated-windows"
 CONFIG_FILE = CONFIG_DIR / "settings.json"
@@ -39,7 +39,7 @@ DEFAULT_TIMERS  = [30, 60, 120]
 HOTKEY_ACTIONS  = [("toggle", "Start / stop"), ("display_off", "Turn screens off"),
                    ("cat_mode", "Cat mode"), ("quit", "Quit")]
 DEFAULT_LEADER  = "ctrl+/"
-DEFAULT_HOTKEYS = {"quit": "q", "display_off": "d", "toggle": "c", "cat_mode": "k"}
+DEFAULT_HOTKEYS = {"quit": "q", "display_off": "a", "toggle": "s", "cat_mode": "c"}
 
 
 # ── Settings ────────────────────────────────────────────────────────────────
