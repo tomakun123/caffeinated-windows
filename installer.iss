@@ -1,5 +1,5 @@
 #define MyAppName "CaffeinatedWin"
-#define MyAppVersion "1.3.1"
+#define MyAppVersion "1.4.0"
 #define MyAppExeName "CaffeinatedWin.exe"
 
 [Setup]

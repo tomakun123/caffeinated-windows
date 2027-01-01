@@ -20,14 +20,14 @@ import ui
 from catmode import KeyboardLock, UNLOCK_WORD
 from hotkeys import HotkeyThread, parse_combo, is_valid_key, vk_to_key, format_combo, format_key
 from keepAwake import (AwakeRequest, DisplayWatcher, turn_off_display, turn_on_display,
-                       display_timeout_seconds)
+                       display_timeout_seconds, shut_down)
 from logo import make_logo, make_cat
 from qr import qr_image
 from remote import PORT, RemoteServer, lan_address, new_token
 from ui import px, label, Button, Card, Field, Switch
 
 APP_NAME    = "Caffeinated (Win)"
-VERSION     = "1.3.1"
+VERSION     = "1.4.0"
 APP_REG_KEY = "CaffeinatedWin"          # same value name the installer writes
 CONFIG_DIR  = Path(os.environ.get("APPDATA", Path.home())) / "caffeinated-windows"
 CONFIG_FILE = CONFIG_DIR / "settings.json"
@@ -35,6 +35,7 @@ CONFIG_FILE = CONFIG_DIR / "settings.json"
 CONTENT_W       = 360
 MAX_MINUTES     = 1440
 MAX_PRESETS     = 5
+SHUTDOWN_DELAY  = 30                     # seconds in which a shutdown can be cancelled
 DEFAULT_TIMERS  = [30, 60, 120]
 HOTKEY_ACTIONS  = [("toggle", "Start / stop"), ("display_off", "Turn screens off"),
                    ("cat_mode", "Cat mode"), ("quit", "Quit")]
@@ -222,6 +223,9 @@ class CaffeinatedApp:
         self._blank_jobs: list[str] = []          # pending root.after ids
         self._capturing:  Optional[str] = None    # hotkey row waiting for a key
         self._prev_window = None                  # had focus before cat mode
+        self._shutdown_at: Optional[float] = None # time.monotonic() of a pending shutdown
+        self._shutdown_job: Optional[str] = None  # its root.after id
+        self._shutdown_from_phone = False
 
         self._instance = instance
         self._awake    = AwakeRequest("Caffeinated is keeping this PC awake")
@@ -285,7 +289,10 @@ class CaffeinatedApp:
             page.grid(row=0, column=0, sticky="nsew")
         self._show_page("main")
 
-        self._build_cat_overlay()
+        self._overlay, _ = self._build_bar("Keyboard locked", f"No mouse? Type “{UNLOCK_WORD}”.",
+                                           "Unlock", lambda: self._set_cat_mode(False))
+        self._shutdown_bar, self._shutdown_note = self._build_bar(
+            "Shutting down", "", "Cancel", self._cancel_shutdown, image="logo")
         self.root.bind_all("<KeyPress>", self._on_keypress)
         self._refresh()
 
@@ -346,6 +353,14 @@ class CaffeinatedApp:
         text = tk.Frame(b, bg=ui.CARD); text.pack(side="left", fill="x", expand=True, padx=px(12))
         label(text, "Cat mode", 14, semibold=True).pack(fill="x")
         label(text, "Locks the keyboard, not the mouse", 12, ui.MUTED).pack(fill="x")
+
+        # Shut down
+        card = Card(page); card.pack(fill="x", pady=(px(14), 0)); b = card.body
+        self._off_btn = Button(b, "Shut down", self._toggle_shutdown, min_width=84)
+        self._off_btn.pack(side="right")
+        text = tk.Frame(b, bg=ui.CARD); text.pack(side="left", fill="x", expand=True)
+        label(text, "Shut down", 14, semibold=True).pack(fill="x")
+        self._off_note = label(text, "", 12, ui.MUTED); self._off_note.pack(fill="x")
         return page
 
     def _build_presets(self) -> None:
@@ -431,17 +446,19 @@ class CaffeinatedApp:
         label(b, "Makes a new code. The old link stops working.", 12, ui.MUTED).pack(fill="x", pady=(px(6), 0))
         return page
 
-    def _build_cat_overlay(self) -> None:
-        win = self._overlay = tk.Toplevel(self.root, bg=ui.CARD)
+    def _build_bar(self, title: str, note: str, button: str, command: Callable[[], None],
+                   image: str = "cat") -> tuple[tk.Toplevel, tk.Label]:
+        """A hidden always-on-top bar with one button. -> (window, note label)"""
+        win = tk.Toplevel(self.root, bg=ui.CARD)
         win.withdraw()
         win.overrideredirect(True)
         win.attributes("-topmost", True)
         box = tk.Frame(win, bg=ui.CARD); box.pack(padx=px(16), pady=px(14))
-        tk.Label(box, image=self._photos["cat"], bg=ui.CARD, bd=0).pack(side="left")
+        tk.Label(box, image=self._photos[image], bg=ui.CARD, bd=0).pack(side="left")
         text = tk.Frame(box, bg=ui.CARD); text.pack(side="left", padx=px(14))
-        label(text, "Keyboard locked", 14, semibold=True).pack(fill="x")
-        label(text, f"No mouse? Type “{UNLOCK_WORD}”.", 12, ui.MUTED).pack(fill="x")
-        Button(box, "Unlock", lambda: self._set_cat_mode(False), "primary", height=38).pack(side="left")
+        label(text, title, 14, semibold=True).pack(fill="x")
+        note_lbl = label(text, note, 12, ui.MUTED); note_lbl.pack(fill="x")
+        Button(box, button, command, "primary", height=38).pack(side="left")
 
         # drag anywhere but the button
         def grab(e): self._grab = (e.x_root - win.winfo_x(), e.y_root - win.winfo_y())
@@ -449,6 +466,7 @@ class CaffeinatedApp:
         for w in (win, box, text, *text.winfo_children(), box.winfo_children()[0]):
             w.bind("<ButtonPress-1>", grab)
             w.bind("<B1-Motion>", drag)
+        return win, note_lbl
 
     # ── Keep awake ─────────────────────────────────────────────────────────
 
@@ -551,7 +569,9 @@ class CaffeinatedApp:
                 self._show_error("Windows didn't allow the keyboard to be locked.")
                 return
             self._prev_window = _user32.GetForegroundWindow()
-            self._show_overlay()
+            self._show_bar(self._overlay)
+            # Take focus: Windows doesn't let us filter keys aimed at an admin window
+            self._overlay.focus_force()
         else:
             self._keyboard.stop()
             self._overlay.withdraw()
@@ -560,16 +580,67 @@ class CaffeinatedApp:
         self._refresh()
         self._tray.icon = make_cat(64) if on else make_logo(64)
 
-    def _show_overlay(self) -> None:
-        win = self._overlay
+    def _show_bar(self, win: tk.Toplevel, offset: int = 24) -> None:
         win.update_idletasks()
         left, top, right, _ = pointer_work_area(*win.winfo_pointerxy())
-        win.geometry(f"+{left + (right - left - win.winfo_reqwidth()) // 2}+{top + px(24)}")
+        win.geometry(f"+{left + (right - left - win.winfo_reqwidth()) // 2}+{top + px(offset)}")
         win.deiconify()
         ui.style_window(win, rounded=True)
         win.lift()
-        # Take focus: Windows doesn't let us filter keys aimed at an admin window
-        win.focus_force()
+
+    # ── Shut down ──────────────────────────────────────────────────────────
+
+    def _toggle_shutdown(self) -> None:
+        if self._shutdown_at is None:
+            self._begin_shutdown()
+        else:
+            self._cancel_shutdown()
+
+    def _begin_shutdown(self, from_phone: bool = False) -> None:
+        if self._shutdown_at is None:             # a second request doesn't restart the countdown
+            self._shutdown_at = time.monotonic() + SHUTDOWN_DELAY
+            self._shutdown_from_phone = from_phone
+            self._show_bar(self._shutdown_bar, offset=120)      # clear of the cat mode bar
+            self._shutdown_tick()
+
+    def _cancel_shutdown(self) -> None:
+        self._shutdown_at = None                  # the next tick sees this and stops
+        self._shutdown_bar.withdraw()
+        self._show_shutdown()
+
+    def _show_shutdown(self) -> None:
+        left = self._shutdown_left()
+        self._off_btn.set("Shut down" if left is None else "Cancel", "normal" if left is None else "primary")
+        if left is None:
+            self._off_note.config(text=f"Gives you {SHUTDOWN_DELAY} seconds to cancel")
+            return
+        when = f"In {left} second{'' if left == 1 else 's'}"
+        self._off_note.config(text=when)
+        self._shutdown_note.config(text=when + (", asked for from your phone" if self._shutdown_from_phone else ""))
+
+    def _shutdown_left(self) -> Optional[int]:
+        return None if self._shutdown_at is None else max(0, int(self._shutdown_at - time.monotonic() + 0.999))
+
+    def _shutdown_tick(self) -> None:
+        if self._shutdown_job is not None:
+            self.root.after_cancel(self._shutdown_job)
+            self._shutdown_job = None
+        left = self._shutdown_left()
+        if left is None:
+            return
+        if left > 0:
+            self._show_shutdown()
+            self._shutdown_job = self.root.after(250, self._shutdown_tick)
+            return
+        overdue = time.monotonic() - self._shutdown_at
+        self._cancel_shutdown()
+        if overdue > 5:                           # the PC slept through the countdown; it's in use again
+            return
+        try:
+            shut_down()
+        except OSError as e:
+            self._show_error(f"Windows didn't shut down: {e}")
+            self._open()
 
     # ── Phone remote ───────────────────────────────────────────────────────
 
@@ -622,7 +693,8 @@ class CaffeinatedApp:
     def _remote_state(self) -> dict:
         return {"pc": socket.gethostname(), "awake": self.enabled, "minutes": self.minutes, "left": self._remaining(),
                 "screens": None if self._screens_on is None else "on" if self._screens_on else "off",
-                "cat": self._keyboard.active, "presets": self.settings.custom_timers}
+                "cat": self._keyboard.active, "presets": self.settings.custom_timers,
+                "shutdown": self._shutdown_left()}
 
     def _remote_run(self, action: str, value: object) -> bool:
         """Called from a server thread with untrusted input: accept only known actions."""
@@ -630,9 +702,10 @@ class CaffeinatedApp:
             job = lambda: self._start(value)
         elif action == "cat" and type(value) is bool:
             job = lambda: self._set_cat_mode(value)
-        elif action in ("stop", "screens_off", "screens_on") and value is None:
+        elif action in ("stop", "screens_off", "screens_on", "shutdown", "cancel_shutdown") and value is None:
             job = {"stop": lambda: self._set_enabled(False), "screens_off": self._turn_screens_off,
-                   "screens_on": self._turn_screens_on}[action]
+                   "screens_on": self._turn_screens_on, "shutdown": lambda: self._begin_shutdown(from_phone=True),
+                   "cancel_shutdown": self._cancel_shutdown}[action]
         else:
             return False
         self._call(job)
@@ -745,6 +818,7 @@ class CaffeinatedApp:
         self._display_switch.set(self.settings.keep_display_on)
         self._display_note.config(text=self._screens_note())
         self._cat_btn.set("Turn off" if self._keyboard.active else "Turn on")
+        self._show_shutdown()
         self._refresh_remote()
         self._refresh_tray(left)
 

@@ -37,7 +37,7 @@ No admin rights · No account · No telemetry
 Stay awake until you say stop, or for a set time. Use the 30 minute, 1 hour and 2 hour buttons, change them to your own, or type any number of minutes up to 24 hours. You can also keep the screens on.
 
 ### 📱 Phone remote
-Scan a QR code and control your PC from your phone's browser, with **no phone app to install**. Turn the screens off or back on, start a timer, or lock the keyboard. It works over your own network and is off until you switch it on.
+Scan a QR code and control your PC from your phone's browser, with **no phone app to install**. Turn the screens off or back on, start a timer, lock the keyboard, or shut the PC down. It works over your own network and is off until you switch it on.
 
 ### 🌙 Screens off, PC on
 Turn off every screen with one click while your PC keeps working. Move the mouse or press a key to wake them.
@@ -122,6 +122,12 @@ The remote is a web page, so it isn't in the App Store or Google Play. Add it to
 ## FAQ
 
 <details>
+<summary><b>How does shutting down work?</b></summary>
+
+Use **Shut down** in the app or the phone remote. You get 30 seconds to cancel, from your phone or the PC. Apps aren't forced to close, so one with unsaved work can hold up the shutdown. You can't turn the PC back on from the remote.
+</details>
+
+<details>
 <summary><b>Why not PowerToys Awake?</b></summary>
 
 If you already use PowerToys and only need to keep your PC awake, Awake does that well. CaffeinatedWin is a small standalone app that adds a phone remote, a screens-off button and cat mode.
@@ -187,6 +193,8 @@ pyinstaller --onefile --noconsole --name CaffeinatedWin --icon icon.ico app.py
 ```
 
 ## What's new
+
+**1.4.0** adds a shut down button to the app and the phone remote, with a 30-second countdown you can cancel.
 
 **1.3.1** has new default shortcuts: `S` to start or stop, `A` for screens off and `C` for cat mode. If you're updating, your saved shortcuts stay as they are.
 

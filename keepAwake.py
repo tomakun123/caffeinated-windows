@@ -9,6 +9,8 @@ the whole process and takes effect immediately.
 """
 from __future__ import annotations
 import ctypes
+import os
+import subprocess
 import sys
 import threading
 import uuid
@@ -124,6 +126,23 @@ def turn_on_display() -> None:
     _kernel32.SetThreadExecutionState(0x2)          # ES_DISPLAY_REQUIRED, once: restart the idle timer
     for dx in (1, -1):
         _user32.mouse_event(0x1, dx, 0, 0, 0)       # MOUSEEVENTF_MOVE
+
+
+def shut_down() -> None:
+    """
+    Shut Windows down now. Raises OSError if Windows refuses.
+
+    Never forced: an app with unsaved work can hold the shutdown up. Don't give
+    shutdown.exe a delay instead of 0, as any delay makes it force apps closed.
+    """
+    exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "shutdown.exe")
+    try:
+        done = subprocess.run([exe, "/s", "/t", "0"], capture_output=True, timeout=10,
+                              stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired as e:
+        raise OSError("no answer from Windows") from e
+    if done.returncode:
+        raise OSError(f"error {done.returncode}")
 
 
 class DisplayWatcher:

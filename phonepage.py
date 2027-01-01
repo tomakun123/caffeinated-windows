@@ -38,6 +38,9 @@ PAGE = """<!DOCTYPE html>
   .big { min-height: 88px; font-size: 18px; }
   .on { background: #f2a65a; color: #241505; }
   .on:active { background: #f7b979; }
+  [hidden] { display: none !important; }
+  .stop { background: #ff8f80; color: #2b0d08; }
+  .stop:active { background: #ffa599; }
   #clock { font-size: 32px; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; }
 </style>
 </head>
@@ -61,11 +64,19 @@ PAGE = """<!DOCTYPE html>
       <div><h2>Cat mode</h2><p id="catnote">Locks the PC's keyboard</p></div>
       <button id="cat">Turn on</button>
     </section>
+    <section>
+      <div class="row"><div><h2>Shut down</h2><p id="offnote" role="status">Turns the PC off</p></div>
+        <button id="off">Shut down</button></div>
+      <div class="grid" id="offask" hidden>
+        <button id="offno">Keep it on</button>
+        <button id="offyes" class="stop">Yes, shut down</button>
+      </div>
+    </section>
   </fieldset>
 </main>
 <script>
 const $ = id => document.getElementById(id);
-let state = null, endsAt = null, busy = 0, seq = 0;
+let state = null, endsAt = null, busy = 0, seq = 0, asking = false;
 
 function chipLabel(m) {
   if (m === null) return "No limit";
@@ -105,7 +116,19 @@ function draw(s) {
   $("cat").textContent = s.cat ? "Unlock" : "Turn on";
   $("cat").classList.toggle("on", s.cat);
   $("catnote").textContent = s.cat ? "Keyboard is locked" : "Locks the PC's keyboard";
+  drawOff();
   drawClock();
+}
+
+function drawOff() {
+  const left = state ? state.shutdown : null, pending = left !== null;
+  if (pending) asking = false;
+  $("offask").hidden = !asking;
+  $("off").hidden = asking;
+  $("off").textContent = pending ? "Cancel" : "Shut down";
+  $("off").classList.toggle("on", pending);
+  $("offnote").textContent = pending ? "Shutting down in " + left + "s"
+    : asking ? "You can't turn it back on from here. Apps with unsaved work may stop it." : "Turns the PC off";
 }
 
 function connected(ok, message) {
@@ -125,7 +148,7 @@ async function call(path, options) {
     draw(s);
     connected(true, "Connected to " + s.pc);
   } catch {
-    if (mine === seq) connected(false, "Can't reach your PC. It may be asleep, or on another network.");
+    if (mine === seq) connected(false, "Can't reach your PC. It may be off, asleep, or on another network.");
   } finally { clearTimeout(timer); }
 }
 
@@ -137,6 +160,13 @@ async function send(action, value = null) {
 
 document.querySelectorAll("[data-do]").forEach(b => b.onclick = () => send(b.dataset.do));
 $("cat").onclick = () => send("cat", !state.cat);
+$("off").onclick = () => {
+  if (state.shutdown !== null) return send("cancel_shutdown");
+  asking = true;
+  drawOff();
+};
+$("offno").onclick = () => { asking = false; drawOff(); };
+$("offyes").onclick = () => { asking = false; drawOff(); send("shutdown"); };
 const poll = () => { if (!document.hidden && !busy) call("state"); };
 document.addEventListener("visibilitychange", poll);
 setInterval(drawClock, 500);
